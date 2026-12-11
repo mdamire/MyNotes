@@ -1,0 +1,245 @@
+# Ansible architecture (overview)
+    source: https://docs.ansible.com/projects/ansible/latest/dev_guide/overview_architecture.html
+
+Ansible:
+    - IT automation engine: provisioning, configuration management, app deployment, orchestration
+    - Agentless: nothing is installed on the managed nodes, it connects over SSH (WinRM for Windows)
+    - Control node (where you run ansible) pushes work to managed nodes (the hosts in the inventory)
+    - Playbooks are YAML and meant to read almost like plain English
+    - Built to model how the tiers of a system relate to each other (web -> app -> db)
+
+    * Flow:
+        control node ───(ssh)───> managed node
+          playbook / ad-hoc cmd      module is copied over, executed, removed
+          inventory                  result comes back as JSON
+
+    * Building blocks (one section each below):
+        # Modules            -> the work, runs ON the managed node
+        # Module utilities   -> shared code used by modules
+        # Plugins            -> extend the engine, runs ON the control node
+        # Inventory          -> which machines, in which groups
+        # Playbooks          -> what to do, on which group, in which order
+        # Search path        -> where ansible finds custom modules/utils/plugins
+
+
+Modules:
+    - Small programs ("units of work") that Ansible pushes to the managed node, runs, then removes
+    - Take parameters that describe the desired state (most modules are idempotent: run twice = same result)
+    - Run on the managed node, not on the control node
+    - No server, daemon or database needed, the control node only needs ansible + ssh
+    - Can be written in any language as long as the output is JSON (built-in ones are Python)
+    - Check if a built-in / collection module already does the job before writing your own
+
+    * Syntax rules:
+        - every task calls exactly one module
+        - module name as key, its parameters as a dict below it (key: value)
+        - old style `module: key=value key=value` still works but the dict form is preferred
+        - use the fully qualified name (FQCN): ansible.builtin.copy, not just copy
+        - output is JSON with changed / failed / msg / ... (capture it with register:)
+        - ad-hoc: ansible <host pattern> -m <module> -a "<arguments>"
+
+    * Example:
+        # from cli (ad-hoc, one-off)
+        $ ansible webservers -m ansible.builtin.ping
+        $ ansible webservers -m ansible.builtin.apt -a "name=nginx state=present" --become
+
+        # same module as a playbook task
+        - name: Install nginx
+          ansible.builtin.apt:
+            name: nginx
+            state: present
+
+
+Module utilities:
+    - Shared helper code that many modules use (argument parsing, exit_json / fail_json, ssh/file helpers, ...)
+    - Exist to avoid duplicating the same code in every module
+    - Shipped together with the module code to the managed node when a module runs
+    - Live in module_utils/ next to the playbook, inside a role, or in a collection (see 1.General.txt)
+
+    * Syntax rules:
+        - must be written in Python or PowerShell
+        - imported inside a module as: from ansible.module_utils.<name> import <thing>
+        - the most used one: from ansible.module_utils.basic import AnsibleModule
+        - a custom file with the same name as a built-in one overrides it (e.g. basic.py overrides ansible.module_utils.basic)
+
+    * Example (minimal custom module using module utils):
+        from ansible.module_utils.basic import AnsibleModule
+
+        def main():
+            module = AnsibleModule(argument_spec=dict(name=dict(type="str", required=True)))
+            module.exit_json(changed=False, msg="hello " + module.params["name"])
+
+        if __name__ == "__main__":
+            main()
+
+
+Plugins:
+    - Extend the core engine: transform data, log output, connect to hosts, read inventory, ...
+    - Run on the control node inside the ansible process (modules run on the managed node)
+    - Common types:
+        # connection: how to reach a host (ssh, local, docker, winrm)
+        # inventory:  where hosts come from (ini, yaml, aws_ec2, ...)
+        # lookup:     pull outside data into a play (file, env, password, ...)
+        # filter:     transform data in jinja2 ({{ x | to_json }})
+        # test:       boolean checks in jinja2 ({{ x is defined }})
+        # callback:   control what is printed / logged while running
+        # become:     privilege escalation (sudo, su, ...)
+        # cache / strategy / vars / action ...
+
+    * Syntax rules:
+        - must be written in Python
+        - each type has its own dir: filter_plugins/, lookup_plugins/, callback_plugins/, ... (see 1.General.txt)
+        - filter:  {{ value | filter_name(args) }}
+        - test:    {{ value is test_name }}
+        - lookup:  {{ lookup('plugin_name', 'arg') }}      (runs on the control node)
+        - inventory plugin is chosen with the plugin: key at the top of an inventory yaml file
+        - enable / choose plugins in ansible.cfg, e.g. [defaults] stdout_callback = <callback name>
+
+    * Example:
+        - name: Read a local file with the file lookup plugin, then upper-case it with a filter
+          ansible.builtin.debug:
+            msg: "{{ lookup('ansible.builtin.file', '/etc/hostname') | upper }}"
+
+        # dynamic inventory plugin (inventory/aws_ec2.yml)
+        plugin: amazon.aws.aws_ec2
+        regions:
+          - eu-north-1
+
+
+Inventory:
+    - The list of machines Ansible manages, grouped how you like (by role, env, region, ...)
+    - Default is a static INI or YAML file. Default path: /etc/ansible/hosts
+    - Variables for hosts / groups go in host_vars/ and group_vars/, or directly in the inventory file
+    - Dynamic inventory: pull hosts from a cloud / CMDB (EC2, OpenStack, ...) with an inventory plugin or script
+    - Can mix: point -i at a directory that holds several static + dynamic sources
+
+    * Syntax rules:
+        - INI: [groupname] header, one host per line
+        - host is a hostname or IP; alias with ansible_host: web1 ansible_host=10.0.0.5
+        - host vars inline after the host: web1 ansible_user=ubuntu ansible_port=2222
+        - [groupname:vars] block sets variables for the whole group
+        - [parent:children] block makes a group of groups
+        - ranges: www[01:50].example.com
+        - two groups always exist: all (every host) and ungrouped
+        - YAML form: all: -> children: -> <group>: -> hosts: -> <host>:
+        - choose the file with -i <path> or in ansible.cfg: inventory = <path>
+
+    * Example (from the docs):
+        [webservers]
+        www1.example.com
+        www2.example.com
+
+        [dbservers]
+        db0.example.com
+        db1.example.com
+
+    * Example (vars, children, range):
+        [webservers]
+        www[01:02].example.com ansible_user=ubuntu
+
+        [webservers:vars]
+        http_port=80
+
+        [production:children]
+        webservers
+        dbservers
+
+    * Same thing in YAML:
+        all:
+          children:
+            webservers:
+              hosts:
+                www1.example.com:
+                www2.example.com:
+            dbservers:
+              hosts:
+                db0.example.com:
+
+
+Playbooks:
+    - Orchestrate many parts of the infrastructure from one YAML file
+    - A playbook is a list of plays; a play maps a group of hosts to tasks and/or roles
+    - Plays run in order, tasks inside a play run in order, each task calls one module
+    - Can control how many machines are updated at the same time (serial) -> rolling updates
+    - Roles bundle tasks, handlers, vars, files and templates for reuse (see 1.General.txt)
+
+    * Syntax rules:
+        - YAML: starts with ---, indent with 2 spaces, never tabs
+        - top level is a list of plays (each play starts with "- ")
+        - each play needs hosts: (group, host, pattern or all)
+        - play keys: name, hosts, become, vars, roles, tasks, handlers, pre_tasks, post_tasks, serial, ...
+        - tasks: is a list; every task should have a name: and one module
+        - handlers run only once, at the end, and only if a task that notify:'s them reported changed
+        - variables / expressions use jinja2: "{{ var }}" (quote the value when it starts with {{ )
+        - serial: N (or "30%") = batch size; max_fail_percentage: stops the rollout on failures
+        - run: ansible-playbook -i <inventory> site.yml [--limit <hosts>] [--check] [--diff] [--tags x]
+
+    * Example (from the docs):
+        ---
+        - hosts: webservers
+          serial: 5 # update 5 machines at a time
+          roles:
+          - common
+          - webapp
+
+        - hosts: content_servers
+          roles:
+          - common
+          - content
+
+    * Example (tasks + handler):
+        ---
+        - name: Configure web servers
+          hosts: webservers
+          become: true
+          vars:
+            http_port: 80
+          tasks:
+            - name: Install nginx
+              ansible.builtin.apt:
+                name: nginx
+                state: present
+
+            - name: Deploy config
+              ansible.builtin.template:
+                src: nginx.conf.j2
+                dest: /etc/nginx/nginx.conf
+              notify: restart nginx
+
+          handlers:
+            - name: restart nginx
+              ansible.builtin.service:
+                name: nginx
+                state: restarted
+
+
+The Ansible search path:
+    - Where Ansible looks for modules, module utilities and plugins when it runs
+    - Searched in this order, first match wins:
+        1. Directories next to the playbook given on the command line
+             ansible-playbook /path/to/play.yml  ->  /path/to/modules, /path/to/module_utils, /path/to/plugins
+        2. Directories next to playbooks statically imported by that playbook
+             - import_playbook: /path/to/subdir/play1.yml  ->  /path/to/subdir/modules, /path/to/subdir/module_utils, /path/to/subdir/plugins
+        3. Subdirectories of roles used by the playbook
+             /path/to/roles/myrole/modules, /path/to/roles/myrole/module_utils, /path/to/roles/myrole/plugins
+        4. Paths set in ansible.cfg or environment variables
+             ansible.cfg: DEFAULT_MODULE_PATH, DEFAULT_MODULE_UTILS_PATH, DEFAULT_CACHE_PLUGIN_PATH, DEFAULT_FILTER_PLUGIN_PATH
+             env:         ANSIBLE_LIBRARY,     ANSIBLE_MODULE_UTILS,      ANSIBLE_CACHE_PLUGINS,     ANSIBLE_FILTER_PLUGINS
+        5. The standard directories that ship with Ansible
+    - Note: "modules" / "plugins" above are placeholders from the docs. The real folder names are
+      library/ (modules), module_utils/, and <type>_plugins/ (filter_plugins/, lookup_plugins/, ...)
+
+    * Rules:
+        - a user file with the same name as a built-in one overrides the built-in
+          (e.g. a custom basic.py overrides ansible.module_utils.basic)
+        - so: do not name custom modules / utils / plugins like built-in ones unless you mean to override them
+
+    * Example:
+        myproject/
+            site.yml
+            library/              # custom modules        (found by step 1)
+            module_utils/         # custom module utils   (found by step 1)
+            filter_plugins/       # custom filter plugins (found by step 1)
+            roles/
+                myrole/
+                    library/      # modules only visible to this role (step 3)

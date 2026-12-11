@@ -1,0 +1,256 @@
+Context:
+    - Gigapay warehouse feed: Postgres (app) → Airbyte → Warehouse → dbt → analytics
+    - Airbyte sync every 20 min + full one nightly
+    - Airbyte Postgres source uses xmin
+        (Terraform: replication_method = detect_changes_with_xmin_system_column)
+
+
+How a Copy Tool Finds Changed Rows:
+
+    * Full Refresh:
+        - copy the whole table every time, replace the old copy
+        - simple, slow for big tables
+
+    * Cursor Column:
+        - a column that increases on change, e.g. updated_at (or id for insert-only tables)
+        - tool remembers highest value seen, next time asks for rows above it
+        - fast with an index on the column
+        - misses deletes and changes that don't update the column
+
+    * xmin:
+        - hidden system column on every row = ID of the transaction that last inserted/updated it
+        - maintained by Postgres automatically, transaction IDs only go up
+        - tool saves the highest xmin copied, next time asks for xmin > that
+        - catches every insert and update, no updated_at needed
+        - can't catch deletes (deleted row has no xmin)
+        - can't be indexed (no indexes on system columns)
+            → every sync scans every row of every synced table, cost grows with table size
+        - transaction IDs are 32-bit and wrap around → Airbyte usually does one full re-sync
+
+    * CDC:
+        - reads the database's change log (WAL) instead of tables
+
+    Method              | Finds changes by     | Full scan each time? | Sees deletes?
+    --------------------|----------------------|----------------------|--------------
+    Full refresh        | copying everything   | Yes                  | Yes (side effect)
+    Cursor (indexed)    | index on updated_at  | No                   | No
+    xmin                | hidden txn ID        | Yes                  | No
+    CDC                 | the WAL              | No                   | Yes
+
+
+WAL (Write-Ahead Log):
+    - ordered log of every change
+    - "write-ahead": change is written to the log BEFORE the data files
+    - exists for crash recovery: after a crash, Postgres replays WAL to get consistent
+    - always written, whether or not anything else uses it
+    - entries are physical/low-level: "on this page, at this offset, write these bytes"
+        (not "insert row X into table Y")
+    - stored as 16 MB files called segments, in the pg_wal directory
+    - same log also feeds replication and backups
+
+
+CDC (Change Data Capture):
+    - a technique, NOT a protocol: capture changes by reading the change log
+    - each DB has its own: Postgres → WAL (logical replication), MySQL → binlog, SQL Server → built-in CDC
+
+    * Postgres CDC building blocks:
+        - Logical replication: streams decoded changes out of the WAL (uses replication protocol)
+        - Output plugin: turns WAL entries into row changes (built-in: pgoutput)
+        - CDC tool: consumes changes (Debezium most common; Airbyte CDC uses Debezium)
+        - Replication slot: bookmark on the primary = how far the consumer has read
+        - Publication: list of tables whose changes are sent
+
+    * Benefits over xmin:
+        - no table scans, work scales with amount changed, not table size
+        - captures deletes (Airbyte marks them in _ab_cdc_deleted_at)
+
+    * Costs / Risks:
+        - needs setup on prod: wal_level = logical, a slot, a publication
+        - WAL is kept until the slot's consumer reads it
+            → consumer stopped for long = WAL piles up = can fill prod disk
+
+
+Physical vs Logical Replication:
+
+    * Physical:
+        - copies WAL byte for byte
+        - receiver must be Postgres, same major version, set up as standby
+        - exact clone of the whole server (all databases), can't pick tables
+        - replica is read-only
+        - used for standbys and read replicas
+
+    * Logical:
+        - WAL is decoded into row changes (INSERT/UPDATE/DELETE + values) = "logical decoding"
+        - receiver gets decoded changes, NOT WAL entries
+        - pick tables via a publication
+        - receiver can be any program speaking the replication protocol
+            (Postgres subscription, Debezium, Airbyte, custom script)
+        - "any program" ≠ "anyone": needs REPLICATION permission (or superuser),
+          must be allowed to connect, only gets published tables
+        - needs wal_level = logical (default WAL lacks table/row-key info)
+        - only committed transactions, in commit order; rollbacks never sent
+        - NOT sent: schema changes (ALTER TABLE), sequence values
+            → why Airbyte needs a schema refresh when app adds a column
+        - "logical" = describes changes by meaning (tables, rows), not location (pages, bytes)
+
+
+Who Streams the WAL (walsender / walreceiver):
+    - the receiver opens the connection, the primary pushes WAL over it
+    - replica: walreceiver connects using primary_conninfo, asks for WAL from a position
+    - primary: one walsender per receiver, reads WAL and streams new records as written
+    - replica writes WAL to disk, replays it, reports progress back
+        → primary uses that to know what WAL it can delete / to wait in sync mode
+    - primary never looks for replicas; replicas are configured with the primary's address
+    - logical replication: same, walsender also decodes into row changes
+    - Misconception: "the replica reads the WAL" → NO, the primary reads its own WAL
+      (usually from memory) and sends it; receiver never touches primary's disk
+    - Postgres 16+: logical decoding can run on a standby → CDC tool can avoid the primary
+
+
+Does Sending WAL Slow the Primary?
+    - usually not noticeably:
+        - WAL is written anyway
+        - sending = cheap sequential read, usually from memory
+        - async by default: commit waits only for primary's own disk
+
+    * What does cost:
+        - synchronous replication: every commit waits a network round trip
+        - network bandwidth: each receiver gets full WAL volume
+        - logical decoding uses CPU; wal_level = logical makes WAL a bit bigger
+        - stopped consumer with a slot: not slowness but disk danger
+
+    * xmin vs CDC load:
+        - xmin: full scan of every synced table every sync (every 20 min at Gigapay)
+        - CDC: continuously decodes only the changes → generally lighter
+
+
+Replication Settings:
+    - synchronous_standby_names: empty (default) = all async; list a receiver = commits wait for it
+    - synchronous_commit: how far a commit waits (per transaction/session)
+        - off: doesn't wait for own disk, fast, may lose last few txns on crash
+        - local: wait for primary's own disk only
+        - remote_write / on / remote_apply: wait for sync replicas, increasing certainty
+    - max_wal_senders: max walsender processes
+    - max_replication_slots: max slots
+    - max_slot_wal_keep_size: cap on WAL a slot can hold back
+        → KEY CDC SAFETY SETTING: past the cap, slot is dropped to protect disk, consumer needs full re-sync
+    - wal_sender_timeout: disconnect unresponsive receivers
+    - logical_decoding_work_mem: memory for decoding before spilling to disk
+    - no setting to lower walsender CPU/IO priority → decode on a standby instead (PG 16+)
+    - CDC consumer is never a sync standby → always async from app's view
+
+
+Backups & Disaster Recovery:
+
+    * Two parts:
+        - Base backup: periodic full physical copy of the data dir (pg_basebackup / backup tool), DB stays online
+        - WAL archiving: each finished 16 MB WAL file copied to safe storage (S3, another server)
+            - archive_mode = on
+            - archive_command = where files go
+            - archiver process runs in background, commits never wait for it
+
+    * Recovery (PITR - Point-In-Time Recovery):
+        1. restore latest base backup older than target time
+        2. Postgres replays archived WAL from there
+        3. stops at end of WAL, or at recovery_target_time
+        - e.g. DELETE FROM invoices at 14:03 → restore to 14:02:59
+
+    * Why both:
+        - only nightly full copies = lose everything since last copy;
+          with WAL archiving you lose at most the last unarchived file (seconds)
+        - full copies are big/slow, WAL holds only changes
+        - WAL alone would need replay from DB creation; base backup = recent starting point
+
+    * Other:
+        - pg_dump: logical backup (SQL/archive export), good for one DB or version moves, NO PITR
+        - tools: pgBackRest, WAL-G, Barman (base backups + archiving + retention + restore)
+        - managed (RDS, Cloud SQL): do all this, "restore to any second in last N days"
+
+    * Impact on production:
+        - WAL streaming & archiving: background, cheap
+        - base backup is the heavy part (reads whole DB, I/O burst). Reduce by:
+            - pg_basebackup --max-rate (or tool's rate limit)
+            - run at night
+            - take it from a replica
+        - compress/encrypt WAL before upload = a little CPU
+        - REAL RISK = failure: WAL is kept until archived AND read by every slot
+            → archiving fails / slot consumer stops → pg_wal fills → disk full → Postgres stops writes
+            → MONITOR: archive failures and pg_wal size
+
+
+Avoiding a Full Backup Every Day:
+    * Less frequent fulls (weekly) + all WAL since:
+        - restores replay more WAL (can take hours)
+        - must keep every WAL file since last full; one missing file breaks the chain
+
+    * Incremental backups (usual answer):
+        - pgBackRest: full, diff (since last full), incr (since last backup of any kind)
+        - Postgres 17: pg_basebackup --incremental + pg_combinebackup at restore
+        - typical: weekly full, daily incremental, continuous WAL archiving
+
+    * Rolling a copy forward with WAL = a standby replica (maybe fed from archive):
+        - fast to get back up, but NOT a real backup: replays mistakes/corruption, no history
+        - recovery_min_apply_delay (e.g. '6h') = delayed replica, window to stop it before
+          a mistake is applied, but still one copy with no history
+
+    * Storage snapshots (ZFS, LVM, EBS):
+        - store only changed blocks, cheap daily when combined with WAL archiving
+
+
+Sending WAL to Many Receivers:
+    - 3 replicas + 1 backup fed directly = primary sends WAL 4 times
+    - usually fine: one more send of in-memory WAL + bandwidth
+
+    * Send once, fan out:
+        - Cascading replication: a replica forwards WAL to other replicas
+            - downstream primary_conninfo points to upstream replica
+            - each hop adds lag
+            - middle replica dies → downstream stops until repointed
+            - sync replication only for replicas directly on the primary
+        - Archive-based: primary uploads each file once, replicas fetch via restore_command
+            - more lag (waits for each 16 MB file)
+            - common hybrid: stream normally, fall back to archive when behind
+        - Archive from a replica: archive_mode = always on a standby,
+          or pgBackRest / WAL-G / pg_receivewal pulling from a replica
+            - often + base backups from replica → backups never touch primary
+    - matters most with: many replicas, cross-region/expensive links, primary short on CPU/network
+
+
+Replica vs Backup:
+    - A REPLICA IS NOT A BACKUP, even on another server
+    - Replica = the present
+        - protects against losing the server (hardware, disk, data-centre outage)
+        - promote → back in seconds/minutes
+        - copies every mistake within a fraction of a second (bad DELETE, migration, attacker)
+    - Backup = the past
+        - protects against lost/damaged data, go back to before the mistake
+        - slower restore (minutes/hours)
+
+                            | Replica                       | Backup
+    ------------------------|-------------------------------|-------------------------------
+    Holds                   | the present                   | the past (any point with WAL)
+    Server/disk dies        | promote, fast                 | restore, slower
+    Bad DELETE/migration    | copied too, useless           | restore to before it
+    Data corruption         | often copied too              | restore older version
+    Attacker/ransomware     | same creds/network, often hit | can be immutable, separate creds
+    RTO (recovery time)     | seconds-minutes               | minutes-hours
+    RPO (data loss)         | near zero                     | up to last archived WAL
+
+    - serious setups have both; delayed replica sits in between but doesn't replace backups
+
+
+Terminology:
+    * "Cluster":
+        - Postgres terms: one running server (one data dir, one port, all its DBs), created by initdb
+        - everyday/cloud: a group of servers (primary + replicas)
+
+    * "Provisioned":
+        - already created/configured for you (cloud provider, Terraform, Ansible) → you get address + creds
+        - AWS: fixed-size instances paid up front vs serverless (e.g. Aurora provisioned vs Aurora Serverless)
+
+
+Key Corrections:
+    - CDC is a technique, not a protocol; logical replication uses Postgres's replication protocol
+    - logical replication sends decoded row changes, not WAL entries
+    - the primary's walsender reads and sends WAL; the replica only receives
+    - a replica on another server is still not a backup
